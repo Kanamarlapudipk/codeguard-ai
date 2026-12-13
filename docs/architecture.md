@@ -79,7 +79,7 @@ erDiagram
   agent_executions ||--o{ llm_usage : consumes
   review_findings ||--o{ review_feedback : gets
 ```
-Playground reviews need a nullable repository on `reviews`; settle this in the Day 2 migration.
+Playground reviews need a nullable repository on `reviews`; settle this in the migration that creates that table.
 
 ## 30 days
 1 foundation; 2 database, Redis, Docker Compose; 3 auth; 4 roles and tenancy; 5 frontend base and CI.
@@ -88,3 +88,6 @@ Playground reviews need a nullable repository on `reviews`; settle this in the D
 18 indexing; 19 retrieval; 20 test generation; 21 dependencies; 22 fixes and GitHub comments; 23 playground.
 24 dashboard and diff; 25 progress and notifications; 26 analytics and policies.
 27 tests; 28 evaluations; 29 security and performance; 30 deployment and portfolio.
+
+## Infrastructure (Day 2)
+The lifespan owns one SQLAlchemy engine (connection pool) and one Redis client per process, and closes them on shutdown. Both connect lazily, so the API starts during an outage and reports it through `/ready`. Each request gets its own `AsyncSession`; the caller commits. The first migration only enables `vector`; tables arrive with their features.
