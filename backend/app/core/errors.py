@@ -1,6 +1,9 @@
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from redis.exceptions import RedisError
+from sqlalchemy.exc import InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from starlette.exceptions import HTTPException
 
 
@@ -25,3 +28,18 @@ def register_error_handlers(app: FastAPI) -> None:
         return error_response(
             422, "validation_error", "Request validation failed", request.state.request_id
         )
+
+    async def unavailable(request: Request, exc: Exception) -> JSONResponse:
+        return error_response(
+            503, "service_unavailable", "Service temporarily unavailable", request.state.request_id
+        )
+
+    for error in (
+        OperationalError,
+        InterfaceError,
+        PoolTimeoutError,
+        RedisError,
+        ConnectionError,
+        TimeoutError,
+    ):
+        app.add_exception_handler(error, unavailable)

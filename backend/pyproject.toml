@@ -11,6 +11,10 @@ dependencies = [
   "uvicorn==0.56.0",
   "pydantic==2.14.4",
   "pydantic-settings==2.16.4",
+  "sqlalchemy[asyncio]==2.1.10",
+  "asyncpg==0.32.0",
+  "alembic==1.20.1",
+  "redis==8.2.0",
 ]
 
 [project.optional-dependencies]
@@ -35,6 +39,9 @@ target-version = "py312"
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "S"]
 ignore = ["S101"]
+
+[tool.ruff.lint.isort]
+known-third-party = ["alembic"]
 
 [tool.mypy]
 strict = true
