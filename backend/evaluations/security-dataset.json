@@ -1,0 +1,10 @@
+[
+  {"code":"api_key = \"hardcoded-value\"", "language":"python", "expected_categories":["hardcoded-secret"], "source":"mock-deterministic"},
+  {"code":"cursor.execute(\"SELECT * FROM users WHERE id=\" + user_id)", "language":"python", "expected_categories":["sql-injection"], "source":"mock-deterministic"},
+  {"code":"subprocess.run(command, shell=True)", "language":"python", "expected_categories":["unsafe-command"], "source":"mock-deterministic"},
+  {"code":"pickle.loads(untrusted)", "language":"python", "expected_categories":["unsafe-deserialization"], "source":"mock-deterministic"},
+  {"code":"try:\\n    work()\\nexcept:\\n    pass", "language":"python", "expected_categories":["exceptions"], "source":"mock-deterministic"},
+  {"code":"def safe_add(a, b):\\n    return a + b", "language":"python", "expected_categories":[],"source":"mock-deterministic"},
+  {"code":"x == None", "language":"python", "expected_categories":["null-check"], "source":"mock-deterministic"},
+  {"code":"print('hello')", "language":"python", "expected_categories":[],"source":"mock-deterministic"}
+]
