@@ -17,3 +17,8 @@ build/
 dist/
 htmlcov/
 coverage.xml
+
+# Frontend generated files
+frontend/test-results/
+frontend/playwright-report/
+*.tsbuildinfo

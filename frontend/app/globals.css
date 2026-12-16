@@ -1,0 +1,37 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root { color-scheme: light; }
+.dark { color-scheme: dark; }
+html { scroll-behavior: smooth; }
+body { @apply bg-slate-50 text-slate-900 antialiased dark:bg-slate-950 dark:text-slate-100; }
+* { @apply border-slate-200 dark:border-slate-800; }
+:focus-visible { @apply outline-none ring-2 ring-violet-500 ring-offset-2 dark:ring-offset-slate-950; }
+@layer components {
+  .card { @apply rounded-xl border bg-white shadow-sm dark:bg-slate-900; }
+  .btn { @apply inline-flex h-10 items-center justify-center rounded-lg px-4 text-sm font-semibold transition disabled:cursor-not-allowed disabled:opacity-50; }
+  .btn-primary { @apply btn bg-violet-600 text-white hover:bg-violet-700; }
+  .btn-secondary { @apply btn border bg-white text-slate-700 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800; }
+  .input { @apply h-10 w-full rounded-lg border bg-white px-3 text-sm placeholder:text-slate-400 dark:bg-slate-950; }
+  .label { @apply mb-1.5 block text-sm font-medium; }
+}
+
+.landing-shell {
+  background:
+    radial-gradient(circle at 78% 18%, rgba(124, 58, 237, 0.10), transparent 22rem),
+    linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+}
+
+.dark .landing-shell {
+  background:
+    radial-gradient(circle at 78% 18%, rgba(124, 58, 237, 0.16), transparent 24rem),
+    linear-gradient(180deg, #020617 0%, #0f172a 100%);
+}
+
+.chart-grid {
+  background-image:
+    linear-gradient(to right, rgba(148, 163, 184, 0.12) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.12) 1px, transparent 1px);
+  background-size: 28px 28px;
+}
