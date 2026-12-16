@@ -143,9 +143,29 @@ async def changed_files(
     user_row = await session.get(User, uuid.UUID(user["id"]))
     if user_row is None or not user_row.github_access_token_encrypted:
         raise HTTPException(status_code=401, detail="GitHub OAuth connection required")
+    repository = await session.scalar(
+        select(Repository).where(
+            Repository.owner_id == uuid.UUID(user["id"]),
+            Repository.full_name == f"{owner}/{repo}",
+        )
+    )
+    if repository is None:
+        raise HTTPException(status_code=404, detail="Personal repository is not synchronized")
     token = decrypt_secret(
         user_row.github_access_token_encrypted,
         get_settings().jwt_secret.get_secret_value(),
     )
-    files = await GitHubClient(token).get_changed_files(owner, repo, number)
+    github = GitHubClient(token)
+    profile = await github.get_user()
+    if owner.lower() != str(profile["login"]).lower():
+        raise HTTPException(status_code=403, detail="Organization repositories are not allowed")
+    pull_request = await session.scalar(
+        select(PullRequest).where(
+            PullRequest.repository_id == repository.id,
+            PullRequest.github_number == number,
+        )
+    )
+    if pull_request is None:
+        raise HTTPException(status_code=404, detail="Pull request is not synchronized")
+    files = await github.get_changed_files(owner, repo, number)
     return [file.__dict__ for file in ingest_github_files(files)]

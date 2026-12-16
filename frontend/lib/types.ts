@@ -22,19 +22,24 @@ export type PullRequest = {
 
 export type Finding = {
   id: string;
+  review_id?: string;
+  agent_name?: string;
   title: string;
+  description?: string;
   severity?: "critical" | "high" | "medium" | "low" | "info";
   category?: string;
   agent?: string;
   file_path?: string;
   line_start?: number;
   line_end?: number;
+  line_number?: number;
   confidence?: number;
   explanation?: string;
   remediation?: string;
   before?: string;
   after?: string;
   diff?: string;
+  verified?: boolean;
 };
 
 export type Review = {

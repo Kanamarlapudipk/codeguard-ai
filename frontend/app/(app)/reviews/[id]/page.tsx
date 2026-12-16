@@ -1,24 +1,29 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { useParams } from "next/navigation";
 import { endpoints } from "@/lib/api";
+import { parseUuidRouteId } from "@/lib/repository-route";
 import type { Finding, Review } from "@/lib/types";
 import { DiffViewer } from "@/components/diff-viewer";
 import { EmptyState, ErrorState, Spinner } from "@/components/ui";
 
-export default function ReviewDetail({params}:{params:{id:string}}){
+export default function ReviewDetail(){
+  const routeParams=useParams<{id:string}>();
+  const id=parseUuidRouteId(routeParams.id);
   const [review,setReview]=useState<Review|null>(null);
   const [findings,setFindings]=useState<Finding[]>([]);
   const [loading,setLoading]=useState(true);
   const [error,setError]=useState("");
   const load=useCallback(async()=>{
     setLoading(true);setError("");
+    if(!id){setReview(null);setFindings([]);setError("Review identifier is invalid");setLoading(false);return}
     try{
-      const [r,f]=await Promise.all([endpoints.review(params.id),endpoints.findings(params.id)]);
+      const [r,f]=await Promise.all([endpoints.review(id),endpoints.findings(id)]);
       setReview(r as Review);setFindings(f as Finding[]);
     }catch(e){setError(e instanceof Error?e.message:"Unable to load review")}
     finally{setLoading(false)}
-  },[params.id]);
+  },[id]);
   useEffect(()=>{void load()},[load]);
 
   if(loading)return <Spinner label="Loading review"/>;
@@ -27,7 +32,7 @@ export default function ReviewDetail({params}:{params:{id:string}}){
   return (
     <>
       <div className="mb-7 flex flex-wrap items-end justify-between gap-4">
-        <div><p className="text-xs font-semibold uppercase tracking-[0.16em] text-violet-600">AI review</p><h1 className="mt-2 max-w-3xl text-3xl font-semibold tracking-tight">{review?.title||`Review ${params.id.slice(0,8)}`}</h1></div>
+        <div><p className="text-xs font-semibold uppercase tracking-[0.16em] text-violet-600">AI review</p><h1 className="mt-2 max-w-3xl text-3xl font-semibold tracking-tight">{review?.title||`Review ${id?.slice(0,8)}`}</h1></div>
         {review&&<span className="rounded-full border px-3 py-1.5 text-xs font-semibold capitalize">{review.status||"unknown"}</span>}
       </div>
       {review&&(

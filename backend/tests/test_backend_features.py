@@ -321,6 +321,277 @@ def test_personal_repository_filter_rejects_organizations() -> None:
     assert [item["full_name"] for item in personal] == ["octocat/demo"]
 
 
+def test_repository_detail_rejects_repository_owned_by_another_github_user(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+    from collections.abc import AsyncIterator
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from app.api.v1 import repositories
+    from app.auth import get_current_user
+    from app.core.config import Settings
+    from app.db.session import get_session
+    from app.main import create_app
+
+    user_id = uuid.uuid4()
+    encrypted_credential = "ciphertext"
+    user_row = SimpleNamespace(github_access_token_encrypted=encrypted_credential)
+    repository = SimpleNamespace(full_name="personal-owner/repository")
+
+    class FakeSession:
+        async def get(self, model: type[object], key: object) -> object:
+            return user_row
+
+        async def scalar(self, statement: object) -> object:
+            return repository
+
+    class FakeGitHubClient:
+        async def get_user(self) -> dict[str, str]:
+            return {"login": "personal-owner"}
+
+        async def get_repository(self, owner: str, repo: str) -> dict[str, str]:
+            raise AssertionError(f"Unexpected repository fetch: {owner}/{repo}")
+
+    async def session_dependency() -> AsyncIterator[FakeSession]:
+        yield FakeSession()
+
+    app = create_app(Settings(app_env="test"))
+    app.dependency_overrides[get_current_user] = lambda: {"id": str(user_id)}
+    app.dependency_overrides[get_session] = session_dependency
+    monkeypatch.setattr(repositories, "decrypt_secret", lambda encrypted, secret: "token")
+    monkeypatch.setattr(repositories, "GitHubClient", lambda token: FakeGitHubClient())
+    monkeypatch.setattr(
+        repositories,
+        "get_settings",
+        lambda: SimpleNamespace(
+            jwt_secret=SimpleNamespace(get_secret_value=lambda: "test-secret"),
+        ),
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/repositories/other-owner/repository")
+
+    assert response.status_code == 403
+    assert response.json()["error"]["message"] == "Organization repositories are not allowed"
+
+
+def test_pull_request_sync_route_persists_personal_repository_pr_with_mock_github(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+    from collections.abc import AsyncIterator
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from app.api.v1 import pull_requests
+    from app.auth import get_current_user
+    from app.core.config import Settings
+    from app.db.session import get_session
+    from app.main import create_app
+    from app.models import PullRequest
+
+    user_id = uuid.uuid4()
+    repository_id = uuid.uuid4()
+    encrypted_credential = "ciphertext"
+    user_row = SimpleNamespace(github_access_token_encrypted=encrypted_credential)
+    repository = SimpleNamespace(id=repository_id, full_name="personal-owner/repository")
+
+    class FakeSession:
+        def __init__(self) -> None:
+            self.scalar_calls = 0
+            self.added: list[PullRequest] = []
+
+        async def get(self, model: type[object], key: object) -> object:
+            return user_row
+
+        async def scalar(self, statement: object) -> object | None:
+            self.scalar_calls += 1
+            return repository if self.scalar_calls == 1 else None
+
+        async def scalars(self, statement: object) -> list[PullRequest]:
+            return self.added
+
+        def add(self, instance: PullRequest) -> None:
+            self.added.append(instance)
+
+        async def commit(self) -> None:
+            return None
+
+    class FakeGitHubClient:
+        async def get_user(self) -> dict[str, str]:
+            return {"login": "personal-owner"}
+
+        async def list_pull_requests(
+            self,
+            owner: str,
+            repo: str,
+            state: str,
+            page: int,
+        ) -> list[dict[str, object]]:
+            assert (owner, repo, state, page) == ("personal-owner", "repository", "open", 1)
+            return [
+                {
+                    "number": 7,
+                    "title": "Handle empty input",
+                    "head": {"sha": "head-sha", "ref": "fix/empty-input"},
+                    "base": {"sha": "base-sha", "ref": "main"},
+                    "state": "open",
+                }
+            ]
+
+    fake_session = FakeSession()
+
+    async def session_dependency() -> AsyncIterator[FakeSession]:
+        yield fake_session
+
+    app = create_app(Settings(app_env="test"))
+    app.dependency_overrides[get_current_user] = lambda: {"id": str(user_id)}
+    app.dependency_overrides[get_session] = session_dependency
+    monkeypatch.setattr(pull_requests, "decrypt_secret", lambda encrypted, secret: "token")
+    monkeypatch.setattr(pull_requests, "GitHubClient", lambda token: FakeGitHubClient())
+    monkeypatch.setattr(
+        pull_requests,
+        "get_settings",
+        lambda: SimpleNamespace(
+            jwt_secret=SimpleNamespace(get_secret_value=lambda: "test-secret"),
+        ),
+    )
+
+    with TestClient(app) as client:
+        response = client.post("/api/v1/pull-requests/personal-owner/repository/sync")
+
+    assert response.status_code == 200
+    assert response.json() == {"created": 1, "updated": 0, "count": 1}
+    assert len(fake_session.added) == 1
+    assert fake_session.added[0].repository_id == repository_id
+    assert fake_session.added[0].github_number == 7
+
+
+def test_changed_files_route_rejects_non_owner_before_fetching_files(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import uuid
+    from collections.abc import AsyncIterator
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from app.api.v1 import pull_requests
+    from app.auth import get_current_user
+    from app.core.config import Settings
+    from app.db.session import get_session
+    from app.main import create_app
+
+    user_id = uuid.uuid4()
+    encrypted_credential = "ciphertext"
+    user_row = SimpleNamespace(github_access_token_encrypted=encrypted_credential)
+    repository = SimpleNamespace(id=uuid.uuid4(), full_name="personal-owner/repository")
+
+    class FakeSession:
+        async def get(self, model: type[object], key: object) -> object:
+            return user_row
+
+        async def scalar(self, statement: object) -> object:
+            return repository
+
+    class FakeGitHubClient:
+        async def get_user(self) -> dict[str, str]:
+            return {"login": "personal-owner"}
+
+        async def get_changed_files(
+            self,
+            owner: str,
+            repo: str,
+            number: int,
+        ) -> list[dict[str, str]]:
+            raise AssertionError(f"Unexpected changed files fetch: {owner}/{repo}#{number}")
+
+    async def session_dependency() -> AsyncIterator[FakeSession]:
+        yield FakeSession()
+
+    app = create_app(Settings(app_env="test"))
+    app.dependency_overrides[get_current_user] = lambda: {"id": str(user_id)}
+    app.dependency_overrides[get_session] = session_dependency
+    monkeypatch.setattr(pull_requests, "decrypt_secret", lambda encrypted, secret: "token")
+    monkeypatch.setattr(pull_requests, "GitHubClient", lambda token: FakeGitHubClient())
+    monkeypatch.setattr(
+        pull_requests,
+        "get_settings",
+        lambda: SimpleNamespace(
+            jwt_secret=SimpleNamespace(get_secret_value=lambda: "test-secret"),
+        ),
+    )
+
+    with TestClient(app) as client:
+        response = client.get("/api/v1/pull-requests/other-owner/repository/2/files")
+
+    assert response.status_code == 403
+    assert response.json()["error"]["message"] == "Organization repositories are not allowed"
+
+
+def test_finding_detail_enforces_review_owner_and_returns_stored_finding() -> None:
+    import uuid
+    from collections.abc import AsyncIterator
+    from types import SimpleNamespace
+
+    from fastapi.testclient import TestClient
+
+    from app.auth import get_current_user
+    from app.core.config import Settings
+    from app.db.session import get_session
+    from app.main import create_app
+    from app.models import Review, ReviewFinding, Severity
+
+    user_id = uuid.uuid4()
+    finding_id = uuid.uuid4()
+    review_id = uuid.uuid4()
+    review = SimpleNamespace(id=review_id, author_id=uuid.uuid4())
+    finding = SimpleNamespace(
+        id=finding_id,
+        review_id=review_id,
+        agent_name="security",
+        category="hardcoded-secret",
+        title="Hardcoded credential",
+        description="A credential is committed in source.",
+        file_path="config.py",
+        line_number=12,
+        severity=Severity.high,
+        confidence=96,
+        remediation="Load the credential from a secret store.",
+        verified=False,
+    )
+
+    class FakeSession:
+        async def get(self, model: type[object], key: object) -> object | None:
+            if model is ReviewFinding:
+                return finding
+            if model is Review:
+                return review
+            return None
+
+    async def session_dependency() -> AsyncIterator[FakeSession]:
+        yield FakeSession()
+
+    app = create_app(Settings(app_env="test"))
+    app.dependency_overrides[get_current_user] = lambda: {"id": str(user_id)}
+    app.dependency_overrides[get_session] = session_dependency
+
+    with TestClient(app) as client:
+        denied = client.get(f"/api/v1/findings/{finding_id}")
+        review.author_id = user_id
+        allowed = client.get(f"/api/v1/findings/{finding_id}")
+        malformed = client.get("/api/v1/findings/not-a-uuid")
+
+    assert denied.status_code == 403
+    assert allowed.status_code == 200
+    assert allowed.json()["description"] == "A credential is committed in source."
+    assert malformed.status_code == 404
+
+
 def test_review_execution_metadata_distinguishes_mock_and_real() -> None:
     mock_result = {
         "execution_source": "mock",

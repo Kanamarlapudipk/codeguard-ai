@@ -18,9 +18,17 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     try { data = JSON.parse(text); } catch { data = text; }
   }
   if (!response.ok) {
-    const message = typeof data === "object" && data && "detail" in data
-      ? String((data as { detail: unknown }).detail)
-      : `Request failed (${response.status})`;
+    const payload = typeof data === "object" && data !== null
+      ? data as Record<string, unknown>
+      : {};
+    const error = typeof payload.error === "object" && payload.error !== null
+      ? payload.error as Record<string, unknown>
+      : {};
+    const message = typeof payload.detail === "string"
+      ? payload.detail
+      : typeof error.message === "string"
+        ? error.message
+        : `Request failed (${response.status})`;
     throw new ApiError(message, response.status, data);
   }
   return data as T;
@@ -46,6 +54,8 @@ export const endpoints = {
   review: (id: string) => api<unknown>(`/api/v1/reviews/${encodeURIComponent(id)}`),
   findings: (reviewId: string) =>
     api<unknown[]>(`/api/v1/reviews/${encodeURIComponent(reviewId)}/findings`),
+  finding: (findingId: string) =>
+    api<unknown>(`/api/v1/findings/${encodeURIComponent(findingId)}`),
   changedFiles: (owner: string, repo: string, number: number) =>
     api<unknown[]>(
       `/api/v1/pull-requests/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/${number}/files`,
