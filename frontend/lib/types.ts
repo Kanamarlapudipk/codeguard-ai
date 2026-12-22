@@ -45,7 +45,7 @@ export type Finding = {
 export type Review = {
   id: string;
   title?: string;
-  status?: "queued" | "running" | "completed" | "failed" | "cancelled";
+  status?: ReviewStatus;
   quality_score?: number;
   repository_name?: string;
   pull_request_number?: number;
@@ -54,4 +54,54 @@ export type Review = {
   token_usage?: number;
   estimated_cost?: number;
   findings?: Finding[];
+};
+
+export type ReviewStatus =
+  | "pending"
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type SkippedReviewFileReason =
+  | "missing_filename"
+  | "excluded_file"
+  | "missing_patch"
+  | "file_size_limit"
+  | "invalid_or_empty_diff";
+
+export type SkippedReviewFile = {
+  path: string;
+  reason: SkippedReviewFileReason;
+};
+
+export type ReviewIngestion = {
+  total_files: number;
+  accepted_files: number;
+  truncated_files: number;
+  total_patch_bytes: number;
+  complete: boolean;
+  skipped_files: SkippedReviewFile[];
+  chunk_count: number;
+};
+
+export type PreparePRReviewRequest = {
+  repository_id: string;
+  pull_request_id: string;
+};
+
+export type PreparedPRReview = {
+  input_type: "github_pr";
+  repository_id: string;
+  repository_name: string;
+  pull_request_id: string;
+  pull_number: number;
+  head_sha: string;
+  base_sha: string;
+  idempotency_key: string;
+  ingestion: ReviewIngestion;
+  existing_review_id: string | null;
+  existing_review_status: ReviewStatus | null;
+  execution_enabled: boolean;
 };

@@ -145,87 +145,598 @@ test("repository detail handles malformed routes and backend access denial", asy
   await expect(page.getByRole("button", { name: "Sync pull requests" })).toHaveCount(0);
 });
 
-test("pull request routes from both pages load files and start reviews only on request", async ({ page }) => {
+
+const prRepository = {
+  id: "550e8400-e29b-41d4-a716-446655440010",
+  name: "codeguard-ai",
+  full_name: "Kanamarlapudipk/codeguard-ai",
+  default_branch: "main",
+  private: false,
+};
+
+const preparedPullRequest = {
+  id: "550e8400-e29b-41d4-a716-446655440011",
+  number: 2,
+  title: "Fix route parsing",
+  state: "open",
+  repository_name: prRepository.full_name,
+};
+
+const prDetailPath =
+  "/pull-requests/Kanamarlapudipk/codeguard-ai/2";
+
+const preparationResponse = {
+  input_type: "github_pr",
+  repository_id: prRepository.id,
+  repository_name: prRepository.full_name,
+  pull_request_id: preparedPullRequest.id,
+  pull_number: 2,
+  head_sha: "a".repeat(40),
+  base_sha: "b".repeat(40),
+  idempotency_key: `review:v1:github_pr:${"c".repeat(64)}`,
+  ingestion: {
+    total_files: 1,
+    accepted_files: 1,
+    truncated_files: 0,
+    total_patch_bytes: 256,
+    complete: true,
+    skipped_files: [],
+    chunk_count: 1,
+  },
+  existing_review_id: null,
+  existing_review_status: null,
+  execution_enabled: false,
+};
+
+async function mockPRPreparation(
+  page: import("@playwright/test").Page,
+) {
   await mockAuthenticatedSession(page);
-  const repository = {
-    id: "personal-repository",
-    name: "codeguard-ai",
-    full_name: "Kanamarlapudipk/codeguard-ai",
-    default_branch: "main",
-    private: false,
-  };
-  const pullRequest = {
-    id: "saved-pr-2",
-    number: 2,
-    title: "Fix route parsing",
-    state: "open",
-    repository_name: repository.full_name,
-  };
-  let reviewRequestBody: Record<string, unknown> | null = null;
 
-  await page.route("**/backend/api/v1/repositories", (route) =>
-    route.fulfill({ json: [repository] }),
+  const preparationRequests: unknown[] = [];
+  const unexpectedWrites: string[] = [];
+
+  await page.route(
+    "**/backend/api/v1/repositories",
+    (route) =>
+      route.fulfill({
+        json: [prRepository],
+      }),
   );
-  await page.route("**/backend/api/v1/repositories/Kanamarlapudipk/codeguard-ai", (route) =>
-    route.fulfill({ json: repository }),
+
+  await page.route(
+    "**/backend/api/v1/repositories/Kanamarlapudipk/codeguard-ai",
+    (route) =>
+      route.fulfill({
+        json: prRepository,
+      }),
   );
-  await page.route("**/backend/api/v1/pull-requests/**", async (route) => {
-    const url = new URL(route.request().url());
-    if (route.request().method() === "POST" && url.pathname.endsWith("/sync")) {
-      await route.fulfill({ json: { created: 0, updated: 1, count: 1 } });
-      return;
-    }
-    if (url.pathname.endsWith("/files")) {
+
+  await page.route(
+    "**/backend/api/v1/pull-requests/**",
+    async (route) => {
+      const pathname = new URL(
+        route.request().url(),
+      ).pathname;
+
+      if (
+        route.request().method() === "POST" &&
+        pathname.endsWith("/sync")
+      ) {
+        await route.fulfill({
+          json: {
+            created: 0,
+            updated: 1,
+            count: 1,
+          },
+        });
+
+        return;
+      }
+
+      if (pathname.endsWith("/files")) {
+        await route.fulfill({
+          json: [
+            {
+              path: "src/guard.ts",
+              lines: [
+                {
+                  content: "return input != null;",
+                },
+              ],
+            },
+          ],
+        });
+
+        return;
+      }
+
       await route.fulfill({
-        json: [{ path: "src/guard.ts", lines: [{ content: "return input != null;" }] }],
+        json: [preparedPullRequest],
       });
-      return;
-    }
-    await route.fulfill({ json: [pullRequest] });
-  });
-  await page.route("**/backend/api/v1/reviews", async (route) => {
-    if (route.request().method() === "POST") {
-      reviewRequestBody = route.request().postDataJSON() as Record<string, unknown>;
-      await route.fulfill({
-        json: {
-          review_id: "550e8400-e29b-41d4-a716-446655440000",
-          status: "pending",
-        },
-      });
-      return;
-    }
-    await route.fulfill({ json: [] });
-  });
-
-  await page.goto("/repositories/Kanamarlapudipk/codeguard-ai");
-  const repositoryPrLink = page.getByRole("link", { name: /#2 Fix route parsing/ });
-  await expect(repositoryPrLink).toHaveAttribute(
-    "href",
-    "/pull-requests/Kanamarlapudipk/codeguard-ai/2",
+    },
   );
 
-  await page.goto("/pull-requests");
-  const listPrLink = page.getByRole("link", { name: /#2 Fix route parsing/ });
-  await expect(listPrLink).toHaveAttribute(
-    "href",
-    "/pull-requests/Kanamarlapudipk/codeguard-ai/2",
+  await page.route(
+    /\/backend\/api\/v1\/reviews(?:\/.*)?$/,
+    async (route) => {
+      const request = route.request();
+
+      const pathname = new URL(
+        request.url(),
+      ).pathname;
+
+      if (
+        request.method() === "POST" &&
+        pathname.endsWith("/prepare-pr")
+      ) {
+        preparationRequests.push(
+          request.postDataJSON(),
+        );
+
+        await route.fulfill({
+          json: preparationResponse,
+        });
+
+        return;
+      }
+
+      if (request.method() !== "GET") {
+        unexpectedWrites.push(pathname);
+
+        await route.fulfill({
+          status: 403,
+          json: {
+            detail:
+              "Review writes are disabled in preparation tests",
+          },
+        });
+
+        return;
+      }
+
+      await route.fulfill({ json: [] });
+    },
   );
-  await listPrLink.click();
-  await expect(page.getByRole("heading", { name: "Pull request #2" })).toBeVisible();
-  await expect(page.getByText("src/guard.ts")).toBeVisible();
-  expect(reviewRequestBody).toBeNull();
 
-  await page.getByRole("button", { name: "Start AI review" }).click();
-  await expect(page).toHaveURL(/\/progress\?review=550e8400-e29b-41d4-a716-446655440000$/);
-  expect(reviewRequestBody).toMatchObject({
-    repository_id: "Kanamarlapudipk/codeguard-ai",
-    pull_request_id: "2",
-    idempotency_key: "github-pr:Kanamarlapudipk/codeguard-ai:2",
-  });
+  return {
+    preparationRequests,
+    unexpectedWrites,
+  };
+}
 
-  await page.goto(`/pull-requests/${encodeURIComponent("Kanamarlapudipk/codeguard-ai/2")}`);
-  await expect(page.getByRole("heading", { name: "Pull request #2" })).toBeVisible();
-});
+test(
+  "PR links from both pages open preparation-only details",
+  async ({ page }) => {
+    const {
+      preparationRequests,
+      unexpectedWrites,
+    } = await mockPRPreparation(page);
+
+    await page.goto(
+      "/repositories/Kanamarlapudipk/codeguard-ai",
+    );
+
+    const repositoryPrLink = page.getByRole(
+      "link",
+      { name: /#2 Fix route parsing/ },
+    );
+
+    await expect(repositoryPrLink).toHaveAttribute(
+      "href",
+      prDetailPath,
+    );
+
+    await repositoryPrLink.click();
+
+    await expect(
+      page.getByRole("heading", {
+        name: "Pull request #2",
+      }),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText("src/guard.ts"),
+    ).toBeVisible();
+
+    expect(preparationRequests).toHaveLength(0);
+
+    await page.goto("/pull-requests");
+
+    const listPrLink = page.getByRole("link", {
+      name: /#2 Fix route parsing/,
+    });
+
+    await expect(listPrLink).toHaveAttribute(
+      "href",
+      prDetailPath,
+    );
+
+    const prepareLink = page.getByRole("link", {
+      name: "Prepare review",
+      exact: true,
+    });
+
+    await expect(prepareLink).toHaveAttribute(
+      "href",
+      prDetailPath,
+    );
+
+    await prepareLink.click();
+
+    await expect(
+      page.getByRole("heading", {
+        name: "Pull request #2",
+      }),
+    ).toBeVisible();
+
+    await expect(
+      page.getByRole("button", {
+        name: "Prepare review",
+        exact: true,
+      }),
+    ).toBeEnabled();
+
+    expect(preparationRequests).toHaveLength(0);
+
+    await expect(
+      page.getByRole("button", {
+        name: "Start AI review",
+      }),
+    ).toHaveCount(0);
+
+    await page.goto(
+      `/pull-requests/${encodeURIComponent(
+        "Kanamarlapudipk/codeguard-ai/2",
+      )}`,
+    );
+
+    await expect(
+      page.getByRole("heading", {
+        name: "Pull request #2",
+      }),
+    ).toBeVisible();
+
+    expect(preparationRequests).toHaveLength(0);
+    expect(unexpectedWrites).toHaveLength(0);
+  },
+);
+
+test(
+  "PR preparation sends database UUIDs and keeps execution disabled",
+  async ({ page }) => {
+    const {
+      preparationRequests,
+      unexpectedWrites,
+    } = await mockPRPreparation(page);
+
+    await page.goto(prDetailPath);
+
+    await page.getByRole("button", {
+      name: "Prepare review",
+      exact: true,
+    }).click();
+
+    await expect(
+      page.getByRole("heading", {
+        name: "Review preparation summary",
+      }),
+    ).toBeVisible();
+
+    expect(preparationRequests).toEqual([
+      {
+        repository_id: prRepository.id,
+        pull_request_id: preparedPullRequest.id,
+      },
+    ]);
+
+    await expect(
+      page.getByText("Complete diff preparation", {
+        exact: true,
+      }),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText(preparationResponse.head_sha),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText(preparationResponse.base_sha),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText("256 B", {
+        exact: true,
+      }),
+    ).toBeVisible();
+
+    await expect(
+      page.getByRole("button", {
+        name: "Start AI review",
+      }),
+    ).toBeDisabled();
+
+    await expect(page).toHaveURL(
+      new RegExp(`${prDetailPath}$`),
+    );
+
+    expect(unexpectedWrites).toHaveLength(0);
+  },
+);
+
+test(
+  "partial preparation displays skipped and truncated files",
+  async ({ page }) => {
+    const { unexpectedWrites } =
+      await mockPRPreparation(page);
+
+    await page.route(
+      "**/backend/api/v1/reviews/prepare-pr",
+      (route) =>
+        route.fulfill({
+          json: {
+            ...preparationResponse,
+            ingestion: {
+              total_files: 3,
+              accepted_files: 2,
+              truncated_files: 1,
+              total_patch_bytes: 2048,
+              complete: false,
+              skipped_files: [
+                {
+                  path: "package-lock.json",
+                  reason: "excluded_file",
+                },
+              ],
+              chunk_count: 4,
+            },
+          },
+        }),
+    );
+
+    await page.goto(prDetailPath);
+
+    await page.getByRole("button", {
+      name: "Prepare review",
+      exact: true,
+    }).click();
+
+    await expect(
+      page.getByText("Partial diff preparation", {
+        exact: true,
+      }),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText("package-lock.json"),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText(
+        "Excluded generated or dependency file",
+      ),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText(
+        /1 file\(s\) contain potentially incomplete diffs/,
+      ),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText("2.00 KiB", {
+        exact: true,
+      }),
+    ).toBeVisible();
+
+    await expect(
+      page.getByRole("button", {
+        name: "Start AI review",
+      }),
+    ).toBeDisabled();
+
+    expect(unexpectedWrites).toHaveLength(0);
+  },
+);
+
+test(
+  "preparation failure preserves changed files and supports retry",
+  async ({ page }) => {
+    const { unexpectedWrites } =
+      await mockPRPreparation(page);
+
+    let attempts = 0;
+
+    await page.route(
+      "**/backend/api/v1/reviews/prepare-pr",
+      async (route) => {
+        attempts += 1;
+
+        if (attempts === 1) {
+          await route.fulfill({
+            status: 409,
+            json: {
+              detail:
+                "Pull request changed during preparation",
+            },
+          });
+
+          return;
+        }
+
+        await route.fulfill({
+          json: preparationResponse,
+        });
+      },
+    );
+
+    await page.goto(prDetailPath);
+
+    await page.getByRole("button", {
+      name: "Prepare review",
+      exact: true,
+    }).click();
+
+    await expect(
+      page.getByText(
+        "Pull request changed during preparation",
+        { exact: true },
+      ),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText("src/guard.ts"),
+    ).toBeVisible();
+
+    await expect(
+      page.getByRole("heading", {
+        name: "Review preparation summary",
+      }),
+    ).toHaveCount(0);
+
+    await page.getByRole("button", {
+      name: "Try again",
+    }).click();
+
+    await expect(
+      page.getByRole("heading", {
+        name: "Review preparation summary",
+      }),
+    ).toBeVisible();
+
+    expect(attempts).toBe(2);
+    expect(unexpectedWrites).toHaveLength(0);
+  },
+);
+
+test(
+  "duplicate preparation clicks do not submit duplicate requests",
+  async ({ page }) => {
+    const { unexpectedWrites } =
+      await mockPRPreparation(page);
+
+    let attempts = 0;
+    let releaseResponse: () => void = () => {};
+
+    const responseGate = new Promise<void>(
+      (resolve) => {
+        releaseResponse = resolve;
+      },
+    );
+
+    await page.route(
+      "**/backend/api/v1/reviews/prepare-pr",
+      async (route) => {
+        attempts += 1;
+
+        await responseGate;
+
+        await route.fulfill({
+          json: preparationResponse,
+        });
+      },
+    );
+
+    await page.goto(prDetailPath);
+
+    const prepareButton = page.getByRole(
+      "button",
+      {
+        name: "Prepare review",
+        exact: true,
+      },
+    );
+
+    try {
+      await prepareButton.evaluate((button) => {
+        const element =
+          button as HTMLButtonElement;
+
+        element.click();
+        element.click();
+      });
+
+      await expect.poll(
+        () => attempts,
+      ).toBe(1);
+
+      await expect(
+        page.getByRole("button", {
+          name: "Preparing review...",
+          exact: true,
+        }),
+      ).toBeDisabled();
+    } finally {
+      releaseResponse();
+    }
+
+    await expect(
+      page.getByRole("heading", {
+        name: "Review preparation summary",
+      }),
+    ).toBeVisible();
+
+    expect(attempts).toBe(1);
+    expect(unexpectedWrites).toHaveLength(0);
+  },
+);
+
+test(
+  "preparation displays existing review without creating a new one",
+  async ({ page }) => {
+    const { unexpectedWrites } =
+      await mockPRPreparation(page);
+
+    const existingReviewId =
+      "550e8400-e29b-41d4-a716-446655440012";
+
+    await page.route(
+      "**/backend/api/v1/reviews/prepare-pr",
+      (route) =>
+        route.fulfill({
+          json: {
+            ...preparationResponse,
+            existing_review_id: existingReviewId,
+            existing_review_status: "completed",
+          },
+        }),
+    );
+
+    await page.goto(prDetailPath);
+
+    await page.getByRole("button", {
+      name: "Prepare review",
+      exact: true,
+    }).click();
+
+    await expect(
+      page.getByRole("heading", {
+        name: "Existing review",
+      }),
+    ).toBeVisible();
+
+    await expect(
+      page.getByText("Status: completed"),
+    ).toBeVisible();
+
+    await expect(
+      page.getByRole("link", {
+        name: "View existing review",
+      }),
+    ).toHaveAttribute(
+      "href",
+      `/reviews/${existingReviewId}`,
+    );
+
+    await expect(
+      page.getByRole("button", {
+        name: "Start AI review",
+      }),
+    ).toBeDisabled();
+
+    expect(unexpectedWrites).toHaveLength(0);
+  },
+);
 
 test("pull request and detail routes handle malformed identifiers and authorization errors", async ({ page }) => {
   await mockAuthenticatedSession(page);
@@ -246,7 +757,12 @@ test("pull request and detail routes handle malformed identifiers and authorizat
   await page.goto("/pull-requests/owner/repository/2");
   await expect(page.locator("main [role=alert]")).toContainText("Forbidden");
   await expect(page.getByRole("button", { name: "Start AI review" })).toHaveCount(0);
-
+  await expect(
+  page.getByRole("button", {
+    name: "Prepare review",
+    exact: true,
+  }),
+).toHaveCount(0);
   await page.goto("/reviews/not-a-uuid");
   await expect(page.locator("main [role=alert]")).toContainText(
     "Review identifier is invalid",

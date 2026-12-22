@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.limits import ReviewSizeLimitError
 from app.auth import decrypt_secret, get_current_user
 from app.core.config import get_settings
 from app.db.session import get_session
@@ -140,32 +141,74 @@ async def changed_files(
     session: AsyncSession = Depends(get_session),  # noqa: B008
     user: dict[str, str] = Depends(get_current_user),  # noqa: B008
 ) -> list[dict[str, Any]]:
-    user_row = await session.get(User, uuid.UUID(user["id"]))
+    user_row = await session.get(
+        User,
+        uuid.UUID(user["id"]),
+    )
+
     if user_row is None or not user_row.github_access_token_encrypted:
-        raise HTTPException(status_code=401, detail="GitHub OAuth connection required")
+        raise HTTPException(
+            status_code=401,
+            detail="GitHub OAuth connection required",
+        )
+
     repository = await session.scalar(
         select(Repository).where(
             Repository.owner_id == uuid.UUID(user["id"]),
             Repository.full_name == f"{owner}/{repo}",
         )
     )
+
     if repository is None:
-        raise HTTPException(status_code=404, detail="Personal repository is not synchronized")
+        raise HTTPException(
+            status_code=404,
+            detail="Personal repository is not synchronized",
+        )
+
+    settings = get_settings()
+
     token = decrypt_secret(
         user_row.github_access_token_encrypted,
-        get_settings().jwt_secret.get_secret_value(),
+        settings.jwt_secret.get_secret_value(),
     )
+
     github = GitHubClient(token)
     profile = await github.get_user()
+
     if owner.lower() != str(profile["login"]).lower():
-        raise HTTPException(status_code=403, detail="Organization repositories are not allowed")
+        raise HTTPException(
+            status_code=403,
+            detail="Organization repositories are not allowed",
+        )
+
     pull_request = await session.scalar(
         select(PullRequest).where(
             PullRequest.repository_id == repository.id,
             PullRequest.github_number == number,
         )
     )
+
     if pull_request is None:
-        raise HTTPException(status_code=404, detail="Pull request is not synchronized")
-    files = await github.get_changed_files(owner, repo, number)
-    return [file.__dict__ for file in ingest_github_files(files)]
+        raise HTTPException(
+            status_code=404,
+            detail="Pull request is not synchronized",
+        )
+
+    files = await github.get_changed_files(
+        owner,
+        repo,
+        number,
+    )
+
+    try:
+        changed = ingest_github_files(
+            files,
+            max_size_kb=settings.max_review_size_kb,
+        )
+    except ReviewSizeLimitError as exc:
+        raise HTTPException(
+            status_code=413,
+            detail=str(exc),
+        ) from exc
+
+    return [file.__dict__ for file in changed]

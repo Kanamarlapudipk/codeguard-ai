@@ -1,21 +1,33 @@
 import asyncio
 import json
+import logging
 import uuid
 from collections.abc import AsyncIterator
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.ai.limits import (
+    ReviewSizeLimitError,
+    validate_review_size,
+)
+from app.ai.review_input import StructuredPRReviewInput
 from app.auth import decrypt_secret, get_current_user
 from app.core.config import get_settings
 from app.db.session import get_session
 from app.integrations.github import GitHubClient
 from app.models import PullRequest, Repository, Review, ReviewFinding, ReviewStatus, User
+from app.services.pr_review import prepare_pr_review
 from app.services.queue import enqueue_review
+from app.services.review_identity import (
+    build_manual_review_key,
+    build_pr_review_key,
+)
 
 router = APIRouter(prefix="/reviews", tags=["reviews"])
 
@@ -23,9 +35,15 @@ router = APIRouter(prefix="/reviews", tags=["reviews"])
 class ReviewRequest(BaseModel):
     repository_id: str
     pull_request_id: str | None = None
-    code: str = Field(max_length=2_000_000)
+    input_type: Literal["manual", "github_pr"] = "manual"
+    code: str = Field(default="", max_length=2_000_000)
     file_path: str | None = None
     idempotency_key: str | None = None
+
+
+class PreparePRReviewRequest(BaseModel):
+    repository_id: uuid.UUID
+    pull_request_id: uuid.UUID
 
 
 class PublishRequest(BaseModel):
@@ -66,6 +84,7 @@ async def list_reviews(
                 "quality_score": review.quality_score,
                 "summary": review.summary,
                 "result": review.result,
+                "error": review.error,
                 "findings": finding_list,
                 "execution_source": review.execution_source,
                 "provider": review.provider,
@@ -86,49 +105,133 @@ async def create_review(
     user: dict[str, str] = Depends(get_current_user),  # noqa: B008
 ) -> dict[str, str]:
     redis = request.app.state.resources.redis
+    settings = get_settings()
+
+    if body.input_type == "github_pr":
+        raise HTTPException(
+            status_code=503,
+            detail="Structured GitHub PR review is not enabled yet",
+        )
+
+    if not body.code.strip():
+        raise HTTPException(
+            status_code=422,
+            detail="Manual review requires non-empty code",
+        )
+
+    try:
+        validate_review_size(
+            body.code,
+            settings.max_review_size_kb,
+        )
+    except ReviewSizeLimitError as exc:
+        raise HTTPException(
+            status_code=413,
+            detail=str(exc),
+        ) from exc
+
+    author_id = uuid.UUID(user["id"])
+
     try:
         repository_uuid = uuid.UUID(body.repository_id)
     except ValueError:
         repository_uuid = None
+
     repository = (
         await session.get(Repository, repository_uuid)
         if repository_uuid is not None
         else await session.scalar(
             select(Repository).where(
-                Repository.owner_id == uuid.UUID(user["id"]),
+                Repository.owner_id == author_id,
                 Repository.full_name == body.repository_id,
             )
         )
     )
+
     if repository is None:
-        raise HTTPException(status_code=404, detail="Repository is not synchronized")
-    if str(repository.owner_id) != user["id"]:
-        raise HTTPException(status_code=403, detail="Forbidden")
-    key = (
-        f"{user['id']}:{body.idempotency_key or body.repository_id}:"
-        f"{body.pull_request_id or 'playground'}"
-    )
-    existing = await redis.get(f"review:idempotency:{key}")
-    if existing:
-        return {"review_id": existing.decode(), "status": "pending"}
-    existing_db = await session.scalar(select(Review).where(Review.idempotency_key == key))
-    if existing_db:
-        return {"review_id": str(existing_db.id), "status": existing_db.status.value}
-    review_uuid = uuid.uuid4()
-    author_id = uuid.UUID(user["id"])
+        raise HTTPException(
+            status_code=404,
+            detail="Repository is not synchronized",
+        )
+
+    if repository.owner_id != author_id:
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden",
+        )
+
     repository_id = repository.id
-    pull_request_id = None
-    if body.pull_request_id:
+    pull_request_id: uuid.UUID | None = None
+
+    if body.pull_request_id is not None:
+        identifier = body.pull_request_id.strip()
+
         try:
-            pull_request_id = uuid.UUID(body.pull_request_id)
+            pr_uuid = uuid.UUID(identifier)
         except ValueError:
-            if body.pull_request_id.isdigit():
-                pull_request_id = await session.scalar(
-                    select(PullRequest.id).where(
-                        PullRequest.repository_id == repository.id,
-                        PullRequest.github_number == int(body.pull_request_id),
-                    )
+            pr_uuid = None
+
+        query = select(PullRequest).where(
+            PullRequest.repository_id == repository_id,
+        )
+
+        if pr_uuid is not None:
+            query = query.where(
+                PullRequest.id == pr_uuid,
+            )
+        elif identifier.isascii() and identifier.isdigit() and len(identifier) <= 9:
+            number = int(identifier)
+
+            if number <= 0:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Invalid pull request identifier",
                 )
+
+            query = query.where(
+                PullRequest.github_number == number,
+            )
+        else:
+            raise HTTPException(
+                status_code=422,
+                detail="Invalid pull request identifier",
+            )
+
+        pull_request = await session.scalar(query)
+
+        if pull_request is None:
+            raise HTTPException(
+                status_code=404,
+                detail=("Pull request is not synchronized with this repository"),
+            )
+
+        pull_request_id = pull_request.id
+
+    key = build_manual_review_key(
+        author_id=author_id,
+        repository_id=repository_id,
+        pull_request_id=pull_request_id,
+        code=body.code,
+        file_path=body.file_path,
+        client_key=body.idempotency_key,
+    )
+
+    existing_query = select(Review).where(
+        Review.idempotency_key == key,
+        Review.author_id == author_id,
+        Review.repository_id == repository_id,
+    )
+
+    existing_db = await session.scalar(existing_query)
+
+    if existing_db is not None:
+        return {
+            "review_id": str(existing_db.id),
+            "status": existing_db.status.value,
+        }
+
+    review_uuid = uuid.uuid4()
+
     session.add(
         Review(
             id=review_uuid,
@@ -139,22 +242,176 @@ async def create_review(
             idempotency_key=key,
         )
     )
-    await session.commit()
+
+    try:
+        await session.commit()
+
+    except IntegrityError:
+        await session.rollback()
+
+        existing_db = await session.scalar(existing_query)
+
+        if existing_db is None:
+            raise
+
+        return {
+            "review_id": str(existing_db.id),
+            "status": existing_db.status.value,
+        }
+
     review_id = str(review_uuid)
-    await redis.set(f"review:owner:{review_id}", user["id"], ex=86400)
-    await redis.set(f"review:idempotency:{key}", review_id, ex=86400)
-    await enqueue_review(
-        redis,
-        review_id,
-        repository_id=body.repository_id,
-        pull_request_id=body.pull_request_id,
-        code=body.code,
-        file_path=body.file_path,
-        idempotency_key=key,
-        author_id=user["id"],
+
+    try:
+        await redis.set(
+            f"review:owner:{review_id}",
+            user["id"],
+            ex=86400,
+        )
+
+        await redis.set(
+            f"review:idempotency:{key}",
+            review_id,
+            ex=86400,
+        )
+
+        await redis.set(
+            f"review:status:{review_id}",
+            "pending",
+            ex=86400,
+        )
+
+        await enqueue_review(
+            redis,
+            review_id,
+            input_type="manual",
+            repository_id=body.repository_id,
+            pull_request_id=body.pull_request_id,
+            code=body.code,
+            file_path=body.file_path,
+            idempotency_key=key,
+            author_id=user["id"],
+        )
+
+    except Exception as exc:
+        stored_review = await session.get(
+            Review,
+            review_uuid,
+        )
+
+        if stored_review is not None:
+            stored_review.status = ReviewStatus.failed
+            stored_review.error = "ReviewQueueError"
+            await session.commit()
+
+        raise HTTPException(
+            status_code=503,
+            detail="Unable to queue review",
+        ) from exc
+
+    return {
+        "review_id": review_id,
+        "status": "pending",
+    }
+
+
+@router.post("/prepare-pr")
+async def prepare_github_pr_review(
+    body: PreparePRReviewRequest,
+    session: AsyncSession = Depends(get_session),  # noqa: B008
+    user: dict[str, str] = Depends(get_current_user),  # noqa: B008
+) -> dict[str, Any]:
+    settings = get_settings()
+    author_id = uuid.UUID(user["id"])
+
+    repository = await session.scalar(
+        select(Repository).where(
+            Repository.id == body.repository_id,
+            Repository.owner_id == author_id,
+        )
     )
-    await redis.set(f"review:status:{review_id}", "pending", ex=86400)
-    return {"review_id": review_id, "status": "pending"}
+
+    if repository is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Repository is not synchronized",
+        )
+
+    pull_request = await session.scalar(
+        select(PullRequest).where(
+            PullRequest.id == body.pull_request_id,
+            PullRequest.repository_id == repository.id,
+        )
+    )
+
+    if pull_request is None:
+        raise HTTPException(
+            status_code=404,
+            detail="Pull request is not synchronized with this repository",
+        )
+
+    account = await session.get(User, author_id)
+
+    if account is None or not account.github_access_token_encrypted:
+        raise HTTPException(
+            status_code=401,
+            detail="GitHub authentication is required",
+        )
+
+    token = decrypt_secret(
+        account.github_access_token_encrypted,
+        settings.jwt_secret.get_secret_value(),
+    )
+
+    github = GitHubClient(token)
+
+    prepared = await prepare_pr_review(
+        github=github,
+        repository_name=repository.full_name,
+        repository_github_id=repository.github_id,
+        pull_number=pull_request.github_number,
+        max_size_kb=settings.max_review_size_kb,
+    )
+
+    try:
+        validated = StructuredPRReviewInput.model_validate(prepared.to_payload())
+
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Prepared pull request payload is invalid",
+        ) from exc
+
+    key = build_pr_review_key(
+        author_id=author_id,
+        repository_id=repository.id,
+        pull_request_id=pull_request.id,
+        head_sha=validated.head_sha,
+        base_sha=validated.base_sha,
+    )
+
+    existing = await session.scalar(
+        select(Review).where(
+            Review.idempotency_key == key,
+            Review.author_id == author_id,
+            Review.repository_id == repository.id,
+            Review.pull_request_id == pull_request.id,
+        )
+    )
+
+    return {
+        "input_type": "github_pr",
+        "repository_id": str(repository.id),
+        "repository_name": validated.repository_name,
+        "pull_request_id": str(pull_request.id),
+        "pull_number": validated.pull_number,
+        "head_sha": validated.head_sha,
+        "base_sha": validated.base_sha,
+        "idempotency_key": key,
+        "ingestion": validated.ingestion.model_dump(mode="json"),
+        "existing_review_id": (str(existing.id) if existing is not None else None),
+        "existing_review_status": (existing.status.value if existing is not None else None),
+        "execution_enabled": False,
+    }
 
 
 @router.get("/{review_id}")
@@ -186,6 +443,7 @@ async def review_status(
         "token_usage": review.token_usage,
         "estimated_cost": review.estimated_cost,
         "result": review.result,
+        "error": review.error,
     }
     return payload
 
@@ -221,6 +479,7 @@ async def review_findings(
             "severity": finding.severity.value,
             "confidence": finding.confidence,
             "remediation": finding.remediation,
+            "evidence": finding.evidence,
             "verified": finding.verified,
         }
         for finding in findings
@@ -237,17 +496,75 @@ async def cancel_review(
     try:
         review_uuid = uuid.UUID(review_id)
     except ValueError as exc:
-        raise HTTPException(status_code=404, detail="Review not found") from exc
-    review = await session.get(Review, review_uuid)
+        raise HTTPException(
+            status_code=404,
+            detail="Review not found",
+        ) from exc
+
+    review = await session.get(
+        Review,
+        review_uuid,
+        with_for_update=True,
+    )
+
     if review is None:
-        raise HTTPException(status_code=404, detail="Review not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Review not found",
+        )
+
     if str(review.author_id) != user["id"]:
-        raise HTTPException(status_code=403, detail="Forbidden")
+        raise HTTPException(
+            status_code=403,
+            detail="Forbidden",
+        )
+
+    if review.status == ReviewStatus.cancelled:
+        await session.rollback()
+
+        return {
+            "review_id": str(review_uuid),
+            "status": "cancelled",
+        }
+
+    if review.status not in {
+        ReviewStatus.pending,
+        ReviewStatus.running,
+    }:
+        raise HTTPException(
+            status_code=409,
+            detail="Only pending or running reviews can be cancelled",
+        )
+
     review.status = ReviewStatus.cancelled
+    review.error = None
+
     await session.commit()
+
     redis = request.app.state.resources.redis
-    await redis.set(f"review:status:{review_id}", "cancelled", ex=86400)
-    return {"review_id": review_id, "status": "cancelled"}
+
+    try:
+        await redis.set(
+            f"review:status:{review_uuid}",
+            "cancelled",
+            ex=86400,
+        )
+
+        await redis.delete(
+            f"review:result:{review_uuid}",
+            f"review:error:{review_uuid}",
+        )
+
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Failed to update Redis cancellation state for review %s",
+            review_uuid,
+        )
+
+    return {
+        "review_id": str(review_uuid),
+        "status": "cancelled",
+    }
 
 
 @router.post("/{review_id}/publish")

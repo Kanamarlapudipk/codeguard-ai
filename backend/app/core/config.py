@@ -2,7 +2,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import SecretStr, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy import URL
 
@@ -44,9 +44,9 @@ class Settings(BaseSettings):
     default_model: str = "mock"
     embedding_model: str = "mock"
     embedding_dimensions: int = 384
-    max_review_size_kb: int = 512
-    review_timeout_seconds: float = 300.0
-    max_token_budget: int = 8000
+    max_review_size_kb: int = Field(default=512, gt=0)
+    review_timeout_seconds: float = Field(default=300.0, gt=0)
+    max_token_budget: int = Field(default=8000, gt=0)
 
     @model_validator(mode="after")
     def validate_production_secrets(self) -> "Settings":
