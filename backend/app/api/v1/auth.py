@@ -21,6 +21,11 @@ from app.auth import (
 from app.db.session import get_session
 from app.integrations.github import GitHubClient, exchange_oauth_code
 from app.models import RefreshToken, User
+from app.services.oauth_state import (
+    clear_oauth_state,
+    consume_oauth_state,
+    store_oauth_state,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 CurrentUser = Annotated[dict[str, str], Depends(get_current_user)]
@@ -47,12 +52,31 @@ class LoginResponse(BaseModel):
 
 
 @router.get("/github/login", response_model=LoginResponse)
-async def github_login(request: Request) -> LoginResponse:
+async def github_login(
+    request: Request,
+    response: Response,
+) -> LoginResponse:
     settings = request.app.state.settings
-    if not settings.github_oauth_client_id:
-        raise HTTPException(status_code=503, detail="GitHub OAuth is not configured")
+
+    if (
+        not settings.github_oauth_client_id.strip()
+        or not settings.github_oauth_client_secret.get_secret_value().strip()
+        or not settings.github_oauth_redirect_uri.strip()
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail="GitHub OAuth is not configured",
+        )
+
     state = generate_state()
-    await request.app.state.resources.redis.set(f"github-oauth:{state}", "1", ex=600)
+
+    await store_oauth_state(
+        request,
+        response,
+        state,
+        secure=settings.app_env == "production",
+    )
+
     params = urlencode(
         {
             "client_id": settings.github_oauth_client_id,
@@ -61,8 +85,9 @@ async def github_login(request: Request) -> LoginResponse:
             "state": state,
         }
     )
+
     return LoginResponse(
-        authorization_url=f"https://github.com/login/oauth/authorize?{params}",
+        authorization_url=(f"https://github.com/login/oauth/authorize?{params}"),
         state=state,
     )
 
@@ -75,10 +100,11 @@ async def github_callback(
     session: AsyncSession = Depends(get_session),  # noqa: B008
 ) -> RedirectResponse:
     settings = request.app.state.settings
-    key = f"github-oauth:{state}"
-    if not await request.app.state.resources.redis.get(key):
-        raise HTTPException(status_code=400, detail="Invalid or expired OAuth state")
-    await request.app.state.resources.redis.delete(key)
+
+    await consume_oauth_state(
+        request,
+        state,
+    )
     token = await exchange_oauth_code(
         code,
         settings.github_oauth_client_id,
@@ -139,6 +165,11 @@ async def github_callback(
         max_age=settings.jwt_refresh_days * 24 * 60 * 60,
         path="/",
     )
+    clear_oauth_state(
+        response,
+        secure=secure,
+    )
+
     return response
 
 

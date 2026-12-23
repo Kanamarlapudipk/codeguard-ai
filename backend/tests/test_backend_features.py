@@ -12,9 +12,14 @@ from app.services.webhooks import verify_github_signature
 
 
 def test_jwt_round_trip_and_expiration_type() -> None:
-    token = create_access_token("user-1", "test-secret", 30)
+    user_id = "10000000-0000-4000-8000-000000000001"
+
+    token = create_access_token(user_id, "test-secret", 30)
+
     claims = verify_jwt(token, "test-secret")
-    assert claims["sub"] == "user-1"
+
+    assert claims["sub"] == user_id
+
     with pytest.raises(HTTPException):
         verify_jwt(token, "wrong-secret")
 
@@ -398,7 +403,11 @@ def test_pull_request_sync_route_persists_personal_repository_pr_with_mock_githu
     repository_id = uuid.uuid4()
     encrypted_credential = "ciphertext"
     user_row = SimpleNamespace(github_access_token_encrypted=encrypted_credential)
-    repository = SimpleNamespace(id=repository_id, full_name="personal-owner/repository")
+    repository = SimpleNamespace(
+        id=repository_id,
+        github_id=100,
+        full_name="personal-owner/repository",
+    )
 
     class FakeSession:
         def __init__(self) -> None:
@@ -424,6 +433,25 @@ def test_pull_request_sync_route_persists_personal_repository_pr_with_mock_githu
     class FakeGitHubClient:
         async def get_user(self) -> dict[str, str]:
             return {"login": "personal-owner"}
+
+        async def get_repository(
+            self,
+            owner: str,
+            repo: str,
+        ) -> dict[str, object]:
+            assert (owner, repo) == (
+                "personal-owner",
+                "repository",
+            )
+
+            return {
+                "id": 100,
+                "full_name": "personal-owner/repository",
+                "owner": {
+                    "login": "personal-owner",
+                    "type": "User",
+                },
+            }
 
         async def list_pull_requests(
             self,
