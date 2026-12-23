@@ -1,0 +1,12 @@
+{
+  "evaluation_type": "mock-deterministic",
+  "provider": "none",
+  "dataset_size": 8,
+  "true_positive": 5,
+  "false_positive": 0,
+  "false_negative": 1,
+  "precision": 1.0,
+  "recall": 0.8333,
+  "average_latency_seconds": 0.002952,
+  "maximum_latency_seconds": 0.021884
+}
